@@ -14,6 +14,7 @@ Edge浏览器和github官网都不能够正确的渲染markdown里的公式，�
 $$
 Q^\pi(s,a)=\mathbb{E}[Z^\pi(s,a)]
 $$
+
 Distributional Q-function 则预测未来累计回报随机变量本身的分布：
 
 $$
