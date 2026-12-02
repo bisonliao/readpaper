@@ -1,5 +1,7 @@
 # Aligning DDPM：从专家动作到噪声监督的完整训练过程
 
+Edge浏览器和github官网都不能够正确的渲染markdown里的公式，要用typora编辑器查看该文档。
+
 本文对应 `.vscode/launch.json` 的 `D3IL: Aligning DDPM (0.25data, run.py)`，依据当前仓库代码整理。
 
 先回答最关键的两个问题：

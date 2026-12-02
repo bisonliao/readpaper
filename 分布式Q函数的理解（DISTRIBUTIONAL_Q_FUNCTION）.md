@@ -1,9 +1,8 @@
 # Distributional Q-Function 学习笔记
 
-本文整理 Distributional Reinforcement Learning 中 Distributional Q-function
-的基本原理，并结合 d3rlpy 2.8.1 的 QR（Quantile Regression）与 IQN
-（Implicit Quantile Network）实现说明数据如何流动、损失如何计算，以及它在
-SAC 和离线强化学习中的作用边界。
+Edge浏览器和github官网都不能够正确的渲染markdown里的公式，要用typora编辑器查看该文档。
+
+本文整理 Distributional Reinforcement Learning 中 Distributional Q-function的基本原理，并结合 d3rlpy 2.8.1 的 QR（Quantile Regression）与 IQN（Implicit Quantile Network）实现说明数据如何流动、损失如何计算，以及它在SAC 和离线强化学习中的作用边界。
 
 > 这里的 distributional 指“对回报的概率分布建模”，与多机多卡的分布式计算
 > （distributed computing）无关。为了避免歧义，也可以称为“分布型 Q 函数”。
