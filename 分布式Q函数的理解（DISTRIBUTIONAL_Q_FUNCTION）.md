@@ -20,6 +20,7 @@ Distributional Q-function 则预测未来累计回报随机变量本身的分布
 $$
 Z^\pi(s,a)=R_0+\gamma R_1+\gamma^2 R_2+\cdots
 $$
+
 普通 Q 是回报分布压缩成一个均值后的结果；Distributional Q 保留了分布的宽度、
 偏斜、多个峰和尾部风险等信息。
 
@@ -50,6 +51,7 @@ SAC 使用随机策略，因此其 critic 所面对的未来回报天然可以�
 $$
 Q(s,A)=10,\qquad Q(s,B)=0.5\times(-10)+0.5\times30=10
 $$
+
 普通 Q-function 只看到两个 `10`，无法区分稳定动作 A 和高风险动作 B。
 Distributional Q-function 可以保留二者完全不同的回报分布。
 
@@ -63,10 +65,13 @@ Distributional Q-function 可以保留二者完全不同的回报分布。
 $$
 F_Z(z)=P(Z\le z)
 $$
+
 分位函数定义为：
+
 $$
 F_Z^{-1}(\tau)=\inf\{z:P(Z\le z)\ge\tau\},\qquad \tau\in[0,1]
 $$
+
 例如：
 
 - 10% 分位点为 `-5`：约 10% 的轨迹回报不超过 `-5`；
@@ -78,10 +83,12 @@ $$
 ## 5. QR 用有限分位点近似回报分布
 
 Quantile Regression Q-function 用 \(N\) 个分位点值近似完整分布：
+
 $$
 Z_\theta(s,a)\approx
 \{z_{\tau_1}(s,a),z_{\tau_2}(s,a),\ldots,z_{\tau_N}(s,a)\}
 $$
+
 d3rlpy 使用每个等概率区间的中点：
 
 $$
@@ -129,16 +136,19 @@ $$
 Q(s,a)=\mathbb{E}[Z(s,a)]
 =\int_0^1F_Z^{-1}(\tau)d\tau
 $$
+
 QR 使用等间隔分位点近似这个积分：
 
 $$
 Q(s,a)\approx\frac{1}{N}\sum_{i=1}^{N}z_{\tau_i}(s,a)
 $$
+
 对于上面的四个输出：
 
 $$
 Q(s,a)\approx\frac{-5+5+14+30}{4}=11
 $$
+
 d3rlpy 的连续动作 QR 实现正是直接求均值：
 
 ```python
@@ -207,15 +217,19 @@ action 2: [z21, z22, z23, z24]
 $$
 Q^\pi(s,a)=\mathbb{E}\left[R+\gamma Q^\pi(S',A')\right]
 $$
+
 Distributional Bellman 方程描述随机变量在分布意义上的相等：
 
 $$
 Z^\pi(s,a)\overset{D}{=}R+\gamma Z^\pi(S',A')
 $$
+
 其中
+
 $$
 \overset{D}{=}
 $$
+
 表示两边具有相同概率分布，不表示每次采样的数值都相等。
 
 假设 target critic 在下一状态输出：
@@ -250,6 +264,7 @@ target_quantiles = [reward, reward, reward, reward]
 $$
 \delta_{ij}=y_j-z_i
 $$
+
 分位数回归使用非对称损失：
 
 $$
@@ -257,10 +272,13 @@ $$
 \left|\tau_i-\mathbb{I}(\delta_{ij}<0)\right|
 L_\kappa(\delta_{ij})
 $$
+
 其中
+
 $$
 L_\kappa
 $$
+
  是 Huber loss。
 
 非对称权重是分位数回归的关键：
@@ -276,6 +294,7 @@ $$
 $$
 4\times4=16
 $$
+
 个误差，而不是简单将第一个预测与第一个目标一一配对。这相当于用目标分位点集合
 作为目标分布的样本，计算当前分位分布与目标分布之间的 quantile regression loss。
 
@@ -323,9 +342,9 @@ actor:
 SAC 默认有两个 critic。每个 critic 先对自己的分位点求平均，得到 \(Q_1(s,a)\) 和
 \(Q_2(s,a)\)，actor 使用较保守的：
 
-\[
+$$
 \min(Q_1(s,a),Q_2(s,a))
-\]
+$$
 
 因此，默认 SAC 最终仍依据期望回报优化动作，Distributional Q 主要改变 critic 的表示
 方式和训练损失，并不会自动改变为风险规避策略。
@@ -358,6 +377,7 @@ $$
 \operatorname{CVaR}_\alpha(Z)
 =\frac{1}{\alpha}\int_0^\alpha F_Z^{-1}(\tau)d\tau
 $$
+
 但 d3rlpy 标准 QR + SAC 不会自动这样做；需要修改 actor 计算价值的逻辑。
 
 ## 12. IQN 与固定 QR 的区别
@@ -373,6 +393,7 @@ IQN 将 \(\tau\) 作为网络的额外输入，学习完整分位函数：
 $$
 z_\tau(s,a)=f_\theta(s,a,\tau)
 $$
+
 训练时随机采样 \(\tau\)：
 
 ```python
