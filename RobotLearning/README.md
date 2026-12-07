@@ -28,6 +28,7 @@
 | CalQL            | Cal-QL 基于 CQL，在离线预训练时用离线轨迹的行为策略回报作为 Q 值的参考下界，限制 CQL 的保守正则项对 Q 值的过度压低，使预训练 Q 值保持在合理的真实回报尺度，从而避免在线微调初期因新动作被错误高估而丢失已有策略，实现更稳定、更高效的在线微调。Cal-QL 通常不需要训练或固定额外策略，而是利用离线轨迹的 Monte Carlo return-to-go 作为行为策略的**参考价值下界**，只修改 CQL 的保守正则项，防止 Q 值被过度压低。这个参考值不直接提出动作，也不直接替换 TD target。 | Off2OnRL           | CQL                                                         |
 | DAPG             | DAPG 是一种以自然策略梯度（NPG）为基础，先用少量专家示范进行行为克隆预训练，再在强化学习损失函数中加入权重逐渐衰减的示范模仿项，从而提高探索效率与策略性能的算法。但是它只是在模拟器中做实验。 | IL-to-Online RL    | NPG（类似REINFORCE）                                        |
 | D3IL             | IL 离线数据的多模态性，是指面对同一任务乃至同一初始场景，示范者可以采用多种语义上不同但都能成功的解法，例如从箱子内侧或外侧推动、按不同顺序处理物体；D3IL 据此构建 benchmark 任务及配套的离线人类示范数据，以“成功率 + 固定初始状态下成功模式的条件熵”衡量 IL 策略能否在完成任务的同时复现这些多模态行为，并系统评测了当时具有代表性的前沿 IL 算法。 | benchmark          |                                                             |
+| D3RL             | 一个基于Pytorch的RL代码库。当前各种RL算法的实现零散分布在各方、没有统一的接口、对于行业从业者来说要吸纳（例如作为论文的baselines）和复现这些算法非常不方便、也难以保证复现的质量。为了解决上述问题，D3RL实现了一批offline RL和online off-policy RL算法。支持扩展自己的算法、示范数据和任务。D3RL的设计和实现并不特别针对robotics这个子领域。包括的**Offline RL**有: BC, DiscreteBC, NFQ, BCQ, DiscreteBCQ, BEAR, CRR, CQL, DiscreteCQL, CalQL, AWAC, PLAS, PLAS+P, TD3+BC, PRDC, ReBRAC, IQL, DecisionTransformer, DiscreteDecisionTransformer；**Online RL**有: DQN, DoubleDQN, DDPG, TD3, SAC, DiscreteSAC | library            |                                                             |
 
 ### bison亲自体验过的不错的库
 
@@ -35,7 +36,7 @@
 | --------- | ------------------------------------------------------------ |
 | robomimic | 提供了很多代码IL和offline RL代码实现，有：BC、BC-RNN、BC-Transformer、Diffusion Policy、HBC、IRIS、BCQ、CQL、IQL、TD3+BC，也包括很多任务、扩展自定义任务也很方便 |
 | D3IL      | 是D3IL，不是D3RL。提供了各种IL算法的实现，有自己的任务，且任务都是多模态的。由于实现的算法本质上都是BC算法的不同变种，所以代码使用hydra脚手架根据配置自动生成，比较整齐。**尽是bug，视觉观测下BC、ACT都不收敛** |
-|           |                                                              |
+| D3RL      | 一个基于Pytorch的RL代码库。当前各种RL算法的实现零散分布在各方、没有统一的接口、对于行业从业者来说要吸纳（例如作为论文的baselines）和复现这些算法非常不方便、也难以保证复现的质量。为了解决上述问题，D3RL实现了一批offline RL和online off-policy RL算法。支持扩展自己的算法、示范数据和任务。D3RL的设计和实现并不特别针对robotics这个子领域。包括的**Offline RL**有: BC, DiscreteBC, NFQ, BCQ, DiscreteBCQ, BEAR, CRR, CQL, DiscreteCQL, CalQL, AWAC, PLAS, PLAS+P, TD3+BC, PRDC, ReBRAC, IQL, DecisionTransformer, DiscreteDecisionTransformer；**Online RL**有: DQN, DoubleDQN, DDPG, TD3, SAC, DiscreteSAC。 |
 
 
 
