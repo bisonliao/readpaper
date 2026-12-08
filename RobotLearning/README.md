@@ -11,6 +11,7 @@
 | DrQ              | DrQ在RL训练更新网络时，对视觉观测进行随机shift增强，并约束同一观测的不同变换具有相近的Q值，从而提升视觉RL训练稳定性并减少陷入次优解。 | 离策略的online RL  | 插件化，可用于多种 model-free off-policy 算法，例如SAC、DQN |
 | DrQ v2           | 在 DrQ 基础上同时修改了 RL backbone、target return、图像增强、探索策略、关键超参数和底层实现。 | 离策略的online RL  | DDPG                                                        |
 | Implicit QL      | 离线 RL 若用标准 Q-learning 提升行为策略，就要对数据外动作外推 Q 值，容易因最大化偏差高估而选错动作。IQL 只在数据动作上计算 Q，用非对称平方损失学习其高 expectile 作为 \(V(s)\)，再用 \(r+ gamma * V(s')\) 进行多步更新，最后按优势加权模仿高价值动作。 | offline RL         | 是一个独立的离线 RL 算法                                    |
+| BEAR             | 还是offline RL算法的OOD老生常谈问题。BEAR（Bootstrapping Error Accumulation Reduction）在 TD3/SAC 式 actor-critic 上增加条件 VAE，用它拟合生成示范数据的行为策略，并为 MMD 约束提供动作样本，使 Bellman backup 与 actor 更新尽量只使用离线数据支持范围内的动作，从而阻止 OOD action 的 Q 误差被反复 bootstrap 放大。 | offline RL         | SAC/TD3                                                     |
 | Conservative QL  | 类似IQL面临的问题，CQL对Q网络的损失函数引入一个正则项：CQL保守项，它会惩罚所有可能动作的Q值，防止高估，同时它会保护离线数据集内的动作，允许他们的Q值相对较高。它可以基于所有基础的价值离策略RL方法，例如DQN  SAC等等 | offline RL         | SAC/DQN/<br />TD3/DDPG                                      |
 | TD3+BC           | 类似IQL面临的问题，该方法在TD3算法的基础上对损失函数增加行为克隆正则项，把TD3算法从online RL改造成了offline RL算法。 | offline RL         | TD3                                                         |
 | BCQ              | 类似IQL面临的问题，BCQ的核心是限制TD目标 y=r+gamma* max_a[Q(s', a)]中的动作 aa 必须接近数据集动作分布：用VAE生成数据分布中的候选动作，再经扰动网络小幅调整，最后由target Q网络从候选动作中选Q值最高者，从而避免对大量OOD动作进行Q值评估。BCQ 并不是要求动作必须是数据集中原封不动出现过的动作，而是通过 VAE + perturbation 生成与数据分布接近的动作。 | offline RL         | DQN/TD3                                                     |
@@ -67,5 +68,6 @@
 | **RoboCasa / RoboCasa365**  | Generalist robot、everyday household manipulation       | RoboCasa365：**365 tasks、2,500+ kitchen scenes、3,200+ objects、2,200+ hours robot demonstrations** | Franka / kitchen environments | generalist policy、multi-task、large-scale simulation        |
 | **RH20T**                   | Contact-rich manipulation、multimodal robot learning    | **110K+ sequences / 147 tasks / 7 robot-gripper configurations** | 多种真实机械臂                | force/tactile/audio/RGB-D、多模态 manipulation               |
 | **RoboTwin**                | Bimanual manipulation、sim-to-real、data generation     | **50 个双臂任务 / 731 objects**（RoboTwin 1.x）              | ALOHA 等双臂平台              | bimanual manipulation、data generation、sim-to-real          |
+| Gymnasium-Robotics          |                                                         |                                                              |                               |                                                              |
 
 ### 
