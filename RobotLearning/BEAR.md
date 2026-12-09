@@ -698,6 +698,6 @@ $$
 
 #### 9、代码
 
-D3RL库提供了BEAR的实现
+D3RL库提供了BEAR的实现，但在SQUARE任务上的尝试没有能够收敛。
 
 官方代码[这里](https://github.com/aviralkumar2907/BEAR)
