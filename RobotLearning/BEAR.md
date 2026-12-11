@@ -701,3 +701,5 @@ $$
 D3RL库提供了BEAR的实现，但在SQUARE任务上的尝试没有能够收敛。
 
 官方代码[这里](https://github.com/aviralkumar2907/BEAR)
+
+关于两个分布的散度度量方法，[这里有个脚本](code/divergence.py)演示KL MMD等三种散度

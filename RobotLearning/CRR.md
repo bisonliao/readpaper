@@ -585,3 +585,5 @@ BCQ 在较简单 DCS 任务可用，在困难任务中表现较弱，因此论�
 [D3RL库](https://github.com/takuseno/d3rlpy/tree/master)号称有实现CRR
 
 Deepmind的[acme框架](https://github.com/google-deepmind/acme/tree/master)里有实现CRR，不过是基于tf或者jax的
+
+这里有[一个单文件实现的CRR](code/crr_can.py)，完成CAN任务
