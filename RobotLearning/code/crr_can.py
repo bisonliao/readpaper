@@ -3,7 +3,8 @@
 
 快速使用（在项目根目录运行；任意 cwd 的产物都写到项目 runs/）：
     python clean/crr_can.py train
-    python clean/crr_can.py train --weight-type exp --beta 1
+    python clean/crr_can.py train --beta 0.003 --component-min-std 0.03 \
+        --mixture-entropy-coef 0.01
     python clean/crr_can.py train --weight-type bc    # 同网络监督对照
     python clean/crr_can.py train --resume runs/<run>/checkpoints/last.pt
     python clean/crr_can.py eval --checkpoint runs/<run>/checkpoints/best.pt
@@ -33,6 +34,10 @@ Algorithm 1、第 5 页 CWP 和§4.2。D3RL只用于交叉检查局部公式，�
   6. --policy-family gaussian --mlp-type plain等仅供消融，不是默认方案。
   7. hidden=1024、4个残差块取自图3/§4.2；pre-norm块布局、学习率、候选数、
      目标间隔具体值为工程选择，不能伪称来自缺失的补充材料。
+  8. 当前CAN稳定化实验默认beta=0.003、GMM分量std下限0.03、mixing熵系数
+     0.01。熵项不是论文CRR原始目标；设--mixture-entropy-coef 0可关闭。
+     调整旨在减少权重退化为1和分量过早塌缩，并不保证提高成功率。旧checkpoint
+     缺少这些字段时，仍使用原std范围exp(-5)～exp(2)和零熵正则。
 
 外部依赖：torch、numpy；真实像素需要 torchvision、h5py、robomimic/robosuite；
 TensorBoard 使用 tensorboardX，视频使用 imageio/ffmpeg。self-test 只需 torch/numpy。
@@ -320,12 +325,19 @@ def mlp(input_dim, hidden, kind='plain', blocks=4):
 
 class Actor(nn.Module):
     def __init__(self, obs_dim, action_dim, hidden=256, policy_family='gaussian',
-                 components=5, mlp_type='plain', residual_blocks=4):
+                 components=5, mlp_type='plain', residual_blocks=4,
+                 component_min_std=math.exp(-5), component_max_std=math.exp(2)):
         super().__init__()
         self.body = mlp(obs_dim, hidden, mlp_type, residual_blocks)
         self.policy_family = policy_family
         self.action_dim = action_dim
         self.components = components if policy_family == 'gmm' else 1
+        if not (math.isfinite(component_min_std) and
+                math.isfinite(component_max_std) and
+                0 < component_min_std < component_max_std):
+            raise ValueError('GMM component std范围必须有限且0 < min < max')
+        self.component_min_logstd = math.log(component_min_std)
+        self.component_max_logstd = math.log(component_max_std)
         self.mu = nn.Linear(hidden, action_dim * self.components)
         self.logstd = nn.Linear(hidden, action_dim * self.components)
         if policy_family == 'gmm':
@@ -337,10 +349,12 @@ class Actor(nn.Module):
             return Normal(self.mu(h).tanh(), self.logstd(h).clamp(-20, 2).exp())
         # 正文§4.2：5分量高斯混合，按整个7维动作选择一个分量，不是每维
         # 独立选分量。log_prob通过MixtureSameFamily使用logsumexp稳定计算。
-        # 分量均值tanh、std范围[-5,2]和环境动作clip为本实现明确的工程选择；
+        # 分量均值tanh、可配置std范围和环境动作clip为明确的工程选择；
         # 不是对GMM整体做tanh，也不在似然中使用不存在的tanh Jacobian。
         means = self.mu(h).reshape(-1, self.components, self.action_dim).tanh()
-        std = self.logstd(h).reshape_as(means).clamp(-5, 2).exp()
+        std = self.logstd(h).reshape_as(means).clamp(
+            self.component_min_logstd, self.component_max_logstd
+        ).exp()
         return MixtureSameFamily(Categorical(logits=self.logits(h)),
                                  Independent(Normal(means, std), 1))
 
@@ -428,6 +442,9 @@ def make_agent(config, device):
         config['obs_dim'], config['action_dim'], config['hidden'],
         config.get('policy_family', 'gaussian'), config.get('mixture_components', 5),
         config.get('mlp_type', 'plain'), config.get('residual_blocks', 4),
+        # 不用新CLI默认值填充旧checkpoint，避免修改旧模型的概率定义。
+        config.get('component_min_std', math.exp(-5)),
+        config.get('component_max_std', math.exp(2)),
     ).to(device)
     critic = Critic(config['obs_dim'], config['action_dim'], config['hidden'],
                     config.get('mlp_type', 'plain'),
@@ -441,6 +458,22 @@ def make_agent(config, device):
             'critic_optim': torch.optim.Adam(critic.parameters(), lr=config['critic_lr'])}
 
 
+def actor_objective(distribution, actions, weights, entropy_coef):
+    """优势权重只作用于示范回归；熵项是各状态mixing概率的未加权平均。
+
+    H=-sum_k p_k log p_k，最大log(K)，只涉及混合分量概率，不是高斯微分熵。
+    最小化 L = -E[w log pi(a|s)] - lambda H；正lambda鼓励避免单分量塌缩。
+    该正则不保证不同分量均值彼此分离，仍须用闭环和分量统计判断效果。
+    """
+    regression = -(weights.detach() * joint_log_prob(distribution, actions)).mean()
+    if isinstance(distribution, MixtureSameFamily):
+        entropy = distribution.mixture_distribution.entropy().mean()
+    else:
+        entropy = regression.new_zeros(())
+    bonus = entropy_coef * entropy
+    return regression - bonus, regression, entropy, bonus
+
+
 def update(agent, batch, config, step):
     """按论文Algorithm 1：先actor优势加权回归，再critic TD，最后同步target。"""
     obs, actions, rewards, next_obs, dones = batch
@@ -450,8 +483,9 @@ def update(agent, batch, config, step):
     weights = advantage_weights(advantage, config['weight_type'],
                                 config['beta'], config['max_weight'])
     distribution = actor(obs)
-    log_prob = joint_log_prob(distribution, actions)
-    actor_loss = -(weights * log_prob).mean()
+    actor_loss, regression, mixture_entropy, entropy_bonus = actor_objective(
+        distribution, actions, weights, config.get('mixture_entropy_coef', 0.0)
+    )
     require_finite(actor_loss, 'actor_loss')
     agent['actor_optim'].zero_grad(set_to_none=True)
     actor_loss.backward()
@@ -481,12 +515,20 @@ def update(agent, batch, config, step):
         ess = weights.sum().square() / weights.square().sum().clamp_min(1e-12)
         metrics = {
             'actor_loss': actor_loss.item(), 'critic_loss': critic_loss.item(),
+            'actor_regression_loss': regression.item(),
+            'mixture_entropy_bonus': entropy_bonus.item(),
             'q_mean': q.mean().item(), 'q_std': q.std(unbiased=False).item(),
             'td_target_mean': target.mean().item(),
             'td_abs_error': (q - target).abs().mean().item(),
             'advantage_mean': advantage.mean().item(),
             'advantage_std': advantage.std(unbiased=False).item(),
             'weight_mean': weights.mean().item(),
+            'weight_std': weights.std(unbiased=False).item(),
+            'weight_max': weights.max().item(),
+            'weight_cap_fraction': (
+                (advantage / config['beta'] >= math.log(config['max_weight']))
+                .float().mean().item() if config['weight_type'] == 'exp' else 0.0
+            ),
             'weight_zero_fraction': (weights == 0).float().mean().item(),
             # ESS=0 表示本批权重全0，binary过滤可能出现这种情况，不自动切BC。
             'weight_ess': ess.item(), 'policy_std': distribution.stddev.mean().item(),
@@ -494,8 +536,14 @@ def update(agent, batch, config, step):
             'actor_grad_norm': actor_grad, 'critic_grad_norm': critic_grad,
         }
         if isinstance(distribution, MixtureSameFamily):
-            metrics['mixture_entropy'] = distribution.mixture_distribution.entropy().mean().item()
-            metrics['component_std'] = distribution.component_distribution.base_dist.scale.mean().item()
+            mixing = distribution.mixture_distribution
+            component_std = distribution.component_distribution.base_dist.scale
+            metrics['mixture_entropy'] = mixture_entropy.item()
+            metrics['mixture_effective_components'] = mixing.entropy().exp().mean().item()
+            metrics['mixture_top_probability'] = mixing.probs.max(-1).values.mean().item()
+            metrics['component_std'] = component_std.mean().item()
+            metrics['component_std_min'] = component_std.min().item()
+            metrics['component_std_max'] = component_std.max().item()
         return metrics
 
 
@@ -663,6 +711,18 @@ class Artifacts:
             self.writer.add_text('offline/configuration',
                                  json.dumps(config, ensure_ascii=False, indent=2),
                                  resume_step or 0)
+            self.writer.add_text('offline/regularization', json.dumps({
+                'beta': config.get('beta'),
+                'weight_type': config.get('weight_type'),
+                'max_weight': config.get('max_weight'),
+                'component_min_std': config.get('component_min_std', math.exp(-5)),
+                'component_max_std': config.get('component_max_std', math.exp(2)),
+                'mixture_entropy_coef': config.get('mixture_entropy_coef', 0.0),
+                'actor_objective': 'weighted_NLL - mixture_entropy_coef * H(mixing)',
+                'entropy_scope': 'mean per-state categorical entropy, not Gaussian entropy',
+                'critic': 'scalar Q, MSE',
+                'visual_backbone': 'frozen torchvision ImageNet ResNet18',
+            }, ensure_ascii=False, indent=2), resume_step or 0)
 
     def scalars(self, prefix, metrics, step):
         if self.writer is not None:
@@ -695,9 +755,28 @@ def config_from_args(args):
               'eval_mode', 'target_update', 'target_interval', 'tau',
               'eval_episodes', 'eval_seed', 'horizon', 'seed', 'threads',
               'policy_family', 'mixture_components', 'mlp_type', 'residual_blocks',
-              'eval_component_noise')
+              'eval_component_noise', 'component_min_std', 'component_max_std',
+              'mixture_entropy_coef')
     return {**{field: getattr(args, field) for field in fields},
             'obs_dim': FEATURE_DIM, 'action_dim': 7, 'weights': WEIGHTS}
+
+
+def resolve_config(config):
+    """用历史值补齐旧.pt缺失字段；不得用新的CLI默认修改旧模型或续训目标。"""
+    config = dict(config)
+    config.setdefault('component_min_std', math.exp(-5))
+    config.setdefault('component_max_std', math.exp(2))
+    config.setdefault('mixture_entropy_coef', 0.0)
+    if not (math.isfinite(config['component_min_std']) and
+            math.isfinite(config['component_max_std']) and
+            0 < config['component_min_std'] < config['component_max_std']):
+        raise ValueError('component std必须有限且0 < min < max')
+    if not (math.isfinite(config['mixture_entropy_coef']) and
+            config['mixture_entropy_coef'] >= 0):
+        raise ValueError('mixture entropy系数必须为非负有限值')
+    if config.get('policy_family', 'gaussian') != 'gmm' and config['mixture_entropy_coef']:
+        raise ValueError('非零mixture entropy正则只适用于GMM，请显式设系数0')
+    return config
 
 
 def metadata(config, identity, run_dir, step, best, history, status):
@@ -720,7 +799,8 @@ def metadata(config, identity, run_dir, step, best, history, status):
             'intentional_variants': ['scalar MSE critic', 'frozen ImageNet vision',
                                      'feedforward policy without LSTM'],
             'engineering_choices': ['pre-norm block layout', 'Gaussian parameter bounds',
-                                    'CAN hyperparameters not supplied by the PDF'],
+                                    'CAN hyperparameters not supplied by the PDF',
+                                    'optional categorical mixture entropy regularization'],
         },
     }
 
@@ -731,7 +811,7 @@ def train(args):
     if resumed is not None:
         if resumed['status'] == 'failed':
             raise ValueError('failed checkpoint 可能含部分更新，仅用于诊断，不能续训')
-        config = resumed['config']
+        config = resolve_config(resumed['config'])
         # argparse 记录用户显式改动的配置；未指定的默认值不覆盖 checkpoint。
         for key in config:
             if '--' + key.replace('_', '-') in args.explicit_options:
@@ -744,7 +824,7 @@ def train(args):
         if resumed['step'] >= args.steps:
             raise ValueError('--steps 必须大于已完成更新数（它表示目标总步数）')
     else:
-        config = config_from_args(args)
+        config = resolve_config(config_from_args(args))
         data_path = args.dataset or DEFAULT_DATA
         stamp = datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')
         run_dir = ROOT / 'runs' / (
@@ -779,6 +859,11 @@ def train(args):
     runtime = {'device': device, 'target_total_steps': args.steps,
                'tensorboard_enabled': not args.no_tensorboard,
                'evaluation_enabled': not args.no_evaluation}
+    if artifacts.writer is not None:
+        artifacts.writer.add_text(
+            'offline/runtime', json.dumps(runtime, ensure_ascii=False, indent=2), step
+        )
+        artifacts.writer.flush()
     atomic_json(run_dir / 'metadata.json', {
         **metadata(config, identity, run_dir, step, best, history, 'running'),
         'runtime': runtime,
@@ -857,7 +942,7 @@ def train(args):
 def eval_command(args):
     torch.set_num_threads(args.threads)
     checkpoint = load_checkpoint(args.checkpoint)
-    config = dict(checkpoint['config'])
+    config = resolve_config(checkpoint['config'])
     for name in ('eval_mode', 'cwp_samples', 'cwp_temperature', 'horizon',
                  'eval_component_noise'):
         value = getattr(args, name)
@@ -928,6 +1013,43 @@ def self_test():
     )
     torch.testing.assert_close(joint_log_prob(distribution, values)[:, 0],
                                expected_logp)
+    # 熵正则的符号/作用域：混合熵最大log(K)，不能误用高斯微分熵。
+    plain_loss, regression, entropy, bonus = actor_objective(
+        distribution, values, torch.ones(3, 1), 0.0
+    )
+    torch.testing.assert_close(plain_loss, regression)
+    regularized, regression2, entropy2, bonus2 = actor_objective(
+        distribution, values, torch.ones(3, 1), 0.01
+    )
+    torch.testing.assert_close(regularized, regression2 - .01 * entropy2)
+    torch.testing.assert_close(bonus2, .01 * entropy2)
+    assert entropy >= 0 and entropy <= math.log(5) + 1e-6
+    # 只启用熵项时，optimizer应当增加非均匀mixing分布的熵。
+    logits = nn.Parameter(torch.tensor([3., 0., -1., -2., -3.]))
+    entropy_optim = torch.optim.SGD([logits], lr=0.1)
+    before_entropy = Categorical(logits=logits).entropy().item()
+    entropy_optim.zero_grad()
+    (-.01 * Categorical(logits=logits).entropy()).backward()
+    entropy_optim.step()
+    assert Categorical(logits=logits).entropy().item() > before_entropy
+    # 极端raw logstd仍遵守配置范围；默认变化不允许污染历史checkpoint。
+    bounded = Actor(1033, 2, hidden=8, policy_family='gmm',
+                    component_min_std=.03, component_max_std=.5)
+    with torch.no_grad():
+        bounded.logstd.weight.zero_()
+        bounded.logstd.bias.fill_(-100.)
+        std = bounded(gx).component_distribution.base_dist.scale
+        torch.testing.assert_close(std, torch.full_like(std, .03))
+        bounded.logstd.bias.fill_(100.)
+        std = bounded(gx).component_distribution.base_dist.scale
+        torch.testing.assert_close(std, torch.full_like(std, .5))
+    legacy_config = resolve_config({**config, 'policy_family': 'gmm'})
+    assert legacy_config['component_min_std'] == math.exp(-5)
+    assert legacy_config['component_max_std'] == math.exp(2)
+    assert legacy_config['mixture_entropy_coef'] == 0
+    assert legacy_config['beta'] == config['beta']  # 不悄悄改beta
+    sharpened = advantage_weights(torch.tensor([[0.003], [-0.003]]), 'exp', .003, 20)
+    torch.testing.assert_close(sharpened, torch.tensor([[math.e], [1 / math.e]]))
     no_noise = sample_actions(gmm, gx, 20, component_noise=False)
     distances = (no_noise[:, :, None, :] - components.loc[:, None, :, :]).abs().sum(-1)
     assert (distances.min(-1).values == 0).all()
@@ -936,7 +1058,9 @@ def self_test():
     assert gmm.mu.weight.grad is not None and gmm.logstd.weight.grad is not None
     gconfig = {**config, 'policy_family': 'gmm', 'mixture_components': 5,
                'mlp_type': 'residual', 'residual_blocks': 2,
-               'weight_type': 'exp', 'target_update': 'hard'}
+               'weight_type': 'exp', 'target_update': 'hard',
+               'component_min_std': .03, 'component_max_std': math.exp(2),
+               'mixture_entropy_coef': .01, 'beta': .003}
     ga = make_agent(gconfig, 'cpu')
     for i in range(3):
         gm = update(ga, batch, gconfig, i)
@@ -1034,7 +1158,7 @@ def self_test():
         assert not list(sink.checkpoints.glob('.*.tmp'))
         sink.close()
     print('SELF-TEST PASS: TD/terminal/边界、权重、优势、梯度隔离、hard/soft同步、'
-          'GMM似然/梯度/无噪声候选、残差MLP、CWP、RNG隔离、完整更新恢复、'
+          'GMM似然/梯度/std边界/混合熵正则/旧配置、残差MLP、CWP、RNG隔离、完整更新恢复、'
           'best/last、no-TB。')
 
 
@@ -1049,6 +1173,13 @@ def positive_float(value):
     number = float(value)
     if not math.isfinite(number) or number <= 0:
         raise argparse.ArgumentTypeError('必须为有限正数')
+    return number
+
+
+def nonnegative_float(value):
+    number = float(value)
+    if not math.isfinite(number) or number < 0:
+        raise argparse.ArgumentTypeError('必须为非负有限数')
     return number
 
 
@@ -1067,12 +1198,17 @@ def parse_args():
     t.add_argument('--residual-blocks', type=positive_int, default=4)
     t.add_argument('--policy-family', choices=['gmm', 'gaussian'], default='gmm')
     t.add_argument('--mixture-components', type=positive_int, default=5)
+    t.add_argument('--component-min-std', type=positive_float, default=0.03,
+                   help='GMM分量std下限；不改变单高斯消融的分布')
+    t.add_argument('--component-max-std', type=positive_float, default=math.exp(2))
+    t.add_argument('--mixture-entropy-coef', type=nonnegative_float, default=0.01,
+                   help='actor loss中减去该系数乘mixing熵，设0关闭')
     t.add_argument('--actor-lr', type=positive_float, default=3e-4)
     t.add_argument('--critic-lr', type=positive_float, default=3e-4)
     t.add_argument('--gamma', type=positive_float, default=.99)
     t.add_argument('--weight-type', choices=['binary', 'exp', 'bc'], default='exp')
     t.add_argument('--advantage-type', choices=['mean', 'max'], default='mean')
-    t.add_argument('--beta', type=positive_float, default=1.)
+    t.add_argument('--beta', type=positive_float, default=0.003)
     t.add_argument('--max-weight', type=positive_float, default=20.)
     t.add_argument('--advantage-samples', type=positive_int, default=4)
     t.add_argument('--target-update', choices=['soft', 'hard'], default='hard')
@@ -1109,6 +1245,11 @@ def parse_args():
         args.explicit_options.add('--eval-component-noise')
     if args.command == 'train' and (args.gamma > 1 or args.tau > 1):
         parser.error('gamma 和 tau 必须 <= 1')
+    if args.command == 'train':
+        if args.component_min_std >= args.component_max_std:
+            parser.error('component-min-std 必须小于 component-max-std')
+        if not args.resume and args.policy_family != 'gmm' and args.mixture_entropy_coef:
+            parser.error('单高斯消融请设置 --mixture-entropy-coef 0')
     return args
 
 
