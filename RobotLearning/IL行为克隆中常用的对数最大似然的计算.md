@@ -17,12 +17,9 @@ a_2
 $$
 
 actor 输入这个状态，输出一个二维动作概率分布。为了便于手算，先假设策略是二维对角高斯分布，即两个动作维度在给定状态后条件独立：
-
-
 $$
 \pi_\phi(a\mid s)
-=
-\mathcal{N}\!\left(
+=\mathcal{N}\!\left(
 a;\,
 \mu_\phi(s),
 \mathrm{diag}\!\left(\sigma_1^2,\sigma_2^2\right)
