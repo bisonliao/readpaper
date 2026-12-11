@@ -293,6 +293,239 @@ $$
 
 ![image-20261210085244099](img/image-20261210085244099.png)
 
+#### 6、Critic Weighted Policy 
+
+##### 6.1  CWP 的目标
+
+CWP 是**执行阶段的近似策略改进**：不修改 actor 和 critic 的参数，而是在 actor 提出的有限个候选动作中，让 critic 提高高价值动作被执行的概率。
+
+它对应的理想改进策略为：
+
+$$
+\overline q(a\mid s)
+=\frac{
+\pi_\phi(a\mid s)
+\exp\!\left(Q_\theta(s,a)/\beta\right)
+}{Z(s)}.
+$$
+
+其中归一化常数为：
+
+$$
+Z(s)
+=\int
+\pi_\phi(a\mid s)
+\exp\!\left(Q_\theta(s,a)/\beta\right)
+\mathrm da.
+$$
+
+连续动作空间中的积分通常难以直接计算，所以论文使用自归一化重要性采样来近似这个分布。
+
+##### 6.2 一次动作选择的完整流程
+
+第一步，从训练好的 actor 在当前状态下采样若干候选动作：
+
+$$
+a_1,a_2,\ldots,a_n
+\sim\pi_\phi(\cdot\mid s).
+$$
+
+第二步，用 critic 计算每个候选动作的价值：
+
+$$
+q_i=Q_\theta(s,a_i).
+$$
+
+如果使用 distributional critic，先对每个候选动作得到回报分布，再取分布的期望作为这里的标量价值：
+
+$$
+q_i
+=\mathbb E\!\left[Z_\theta(s,a_i)\right].
+$$
+
+第三步，把价值转换成未归一化权重：
+
+$$
+u_i=\exp\!\left(\frac{q_i}{\beta}\right).
+$$
+
+第四步，在有限候选集合内归一化：
+
+$$
+p_i
+=\frac{u_i}{\sum_{j=1}^{n}u_j}
+=\frac{
+\exp\!\left(q_i/\beta\right)
+}{
+\sum_{j=1}^{n}
+\exp\!\left(q_j/\beta\right)
+}.
+$$
+
+为了避免指数溢出，实际实现会先减去候选价值中的最大值：
+
+$$
+p_i
+=\frac{
+\exp\!\left((q_i-q_{\max})/\beta\right)
+}{
+\sum_{j=1}^{n}
+\exp\!\left((q_j-q_{\max})/\beta\right)
+}.
+$$
+
+第五步，按照这些离散概率抽取一个候选动作并交给环境：
+
+$$
+I\sim\operatorname{Categorical}(p_1,\ldots,p_n),
+$$
+
+$$
+a_{\mathrm{exec}}=a_I.
+$$
+
+因此，CWP **不是直接执行 actor 的均值，也不是必然选择 critic 评分最高的动作**；它是在 actor 生成的候选动作中，按 critic 价值进行随机重采样。
+
+##### 6.3 CWP 的二维动作数值例子
+
+假设 actor 在某个状态下采样了四个二维候选动作：
+
+$$
+a_1=
+\begin{bmatrix}
+0.2\\
+-0.1
+\end{bmatrix},
+\quad
+a_2=
+\begin{bmatrix}
+0.7\\
+-0.4
+\end{bmatrix},
+\quad
+a_3=
+\begin{bmatrix}
+0.5\\
+-0.3
+\end{bmatrix},
+\quad
+a_4=
+\begin{bmatrix}
+-0.2\\
+0.6
+\end{bmatrix}.
+$$
+
+critic 给出的价值分别为：
+
+$$
+q_1=3.0,
+\qquad
+q_2=4.5,
+\qquad
+q_3=4.0,
+\qquad
+q_4=2.0.
+$$
+
+假设温度为：
+
+$$
+\beta=0.5.
+$$
+
+减去最大价值并除以温度后，得到稳定化的 softmax 输入：
+
+$$
+\frac{1}{0.5}
+\begin{bmatrix}
+3.0-4.5\\
+4.5-4.5\\
+4.0-4.5\\
+2.0-4.5
+\end{bmatrix}
+=
+\begin{bmatrix}
+-3\\
+0\\
+-1\\
+-5
+\end{bmatrix}.
+$$
+
+相应的未归一化权重约为：
+
+$$
+\begin{bmatrix}
+\exp(-3)\\
+\exp(0)\\
+\exp(-1)\\
+\exp(-5)
+\end{bmatrix}
+\approx
+\begin{bmatrix}
+0.0498\\
+1.0000\\
+0.3679\\
+0.0067
+\end{bmatrix}.
+$$
+
+归一化后得到：
+
+$$
+\begin{bmatrix}
+p_1\\
+p_2\\
+p_3\\
+p_4
+\end{bmatrix}
+\approx
+\begin{bmatrix}
+0.0350\\
+0.7020\\
+0.2583\\
+0.0047
+\end{bmatrix}.
+$$
+
+第二个候选动作价值最高，所以被选择的概率约为百分之七十；第三个动作仍有约百分之二十六的概率被选中。这正是“critic 加权策略”，而不是贪心最大化 critic。
+
+##### 6.4 温度和候选数量分别控制什么
+
+温度越小，概率越集中到高价值候选，行为越接近在候选集中取最大值：
+
+$$
+\beta\rightarrow 0^+.
+$$
+
+温度越大，候选的价值权重越接近一致，CWP 越接近直接从原 actor 采样：
+
+$$
+\beta\rightarrow\infty.
+$$
+
+候选数量越多，越有机会从 actor 分布中发现高价值动作，也能更好地近似理想改进策略，但每一步需要更多 actor 采样和 critic 前向计算。
+
+##### 6.5 CWP 与 CRR actor 训练的区别
+
+| 对比项        | CRR 的 actor 训练                        | CWP                                    |
+| ------------- | ---------------------------------------- | -------------------------------------- |
+| 发生阶段      | 离线训练阶段                             | 评估或部署阶段                         |
+| 候选来源      | 离线数据中的动作是回归标签               | 当前 actor 采样的多个动作是候选        |
+| critic 的作用 | 计算优势权重，缩放数据动作的对数似然梯度 | 计算候选动作权重，决定实际执行哪个动作 |
+| 是否更新参数  | 更新 actor                               | 不更新 actor 或 critic                 |
+| 最终动作      | 训练阶段不需要向环境执行动作             | 从有限候选集合中重采样并执行           |
+
+二者都使用指数价值加权，但加权对象不同：CRR 训练时加权的是**离线数据动作产生的监督学习损失**；CWP 执行时加权的是**当前 actor 生成的候选动作被选中的概率**。
+
+##### 6.6 CWP 的边界
+
+- CWP 只能在 actor 能生成的候选动作附近改进，actor 从不覆盖的动作几乎不可能被选中。
+- critic 如果高估某个候选动作，CWP 也会放大这个错误；它并没有消除离线 critic 的外推风险。
+- 候选数量有限，因此只是对理想加权策略的蒙特卡洛近似。
+- 如果把重采样改成直接取最高价值候选，就变成候选集合上的贪心动作选择，不再是论文描述的 CWP。
+
 ### 四、效果：实验支持了什么，哪些结论需要保留条件？
 
 #### 1. 任务覆盖：从低维状态控制到视觉、高自由度和部分可观测控制
