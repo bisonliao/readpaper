@@ -22,6 +22,7 @@ actor 输入这个状态，输出一个二维动作概率分布。为了便于�
 
 
 $$
+
 \pi_\phi(a\mid s)
 =
 \mathcal{N}\!\left(
@@ -29,6 +30,7 @@ a;\,
 \mu_\phi(s),
 \mathrm{diag}\!\left(\sigma_1^2,\sigma_2^2\right)
 \right).
+
 $$
 
 
