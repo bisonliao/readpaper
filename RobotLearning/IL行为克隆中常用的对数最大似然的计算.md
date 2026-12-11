@@ -162,10 +162,10 @@ $$
 
 这个例子中：
 
+
 $$
 \nabla_{\mu}\log\pi_\phi(a_{\mathrm{data}}\mid s)
-=
-\begin{bmatrix}
+=\begin{bmatrix}
 1.2\\
 -3.2
 \end{bmatrix}.
