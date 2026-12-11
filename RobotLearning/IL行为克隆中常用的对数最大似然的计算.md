@@ -20,20 +20,9 @@ $$
 
 actor 输入这个状态，输出一个二维动作概率分布。为了便于手算，先假设策略是二维对角高斯分布，即两个动作维度在给定状态后条件独立：
 
-
 $$
-
-\pi_\phi(a\mid s)
-=
-\mathcal{N}\!\left(
-a;\,
-\mu_\phi(s),
-\mathrm{diag}\!\left(\sigma_1^2,\sigma_2^2\right)
-\right).
-
+\pi_\phi(a\mid s)=\mathcal{N}\left(a;\mu_\phi(s),\mathrm{diag}\left(\sigma_1^2,\sigma_2^2\right)\right)
 $$
-
-
 
 actor 输出四个量：两个动作维度的均值，以及两个动作维度的标准差。工程实现一般输出标准差的对数，再通过指数函数或其他正值变换得到标准差。
 $$
