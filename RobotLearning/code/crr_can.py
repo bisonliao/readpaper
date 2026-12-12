@@ -51,6 +51,15 @@ Algorithm 1、第 5 页 CWP 和§4.2。D3RL只用于交叉检查局部公式，�
 TensorBoard 使用 tensorboardX，视频使用 imageio/ffmpeg。self-test 只需 torch/numpy。
 官方 ResNet 源码仍由 torchvision 定义；算法、融合/数据/环境/日志代码在本文件
 直接展开，无项目文件导入、算法继承、工厂注册或回调式训练循环。
+
+已知评测结果（best.pt，均使用50个独立seed进行闭环评测）：
+  - scalar critic：success_rate = 0.96
+  - categorical distributional critic：success_rate = 0.88
+
+本次实验中，scalar critic 比 distributional critic 高8个百分点。50个独立seed
+比训练期间每次10局的评测更有参考价值，但这仍是各自单次训练所得best.pt的
+结果，不能据此证明scalar critic在其他随机种子、数据集或任务上普遍更优。
+
 """
 
 import argparse
