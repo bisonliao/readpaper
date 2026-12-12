@@ -3,6 +3,7 @@
 
 快速使用（在项目根目录运行；任意 cwd 的产物都写到项目 runs/）：
     python clean/crr_can.py train
+    python clean/crr_can.py train --critic-type scalar  # 保留标量MSE消融
     python clean/crr_can.py train --beta 0.003 --component-min-std 0.03 \
         --mixture-entropy-coef 0.01
     python clean/crr_can.py train --weight-type bc    # 同网络监督对照
@@ -21,11 +22,13 @@
 算法依据：clean/CRR.pdf，Wang et al., CRR, NeurIPS 2020，公式 (1)--(4)、
 Algorithm 1、第 5 页 CWP 和§4.2。D3RL只用于交叉检查局部公式，不决定默认。
 默认「5分量GMM + 4个残差块MLP + exp权重 + 定期hard target + 无分量噪声CWP」。
-按用户选定范围仍采用标量Q和冻结ImageNet特征；论文使用分布式critic、训练
-视觉骨干，并在需要历史的任务中使用LSTM，因此不宣称完整复现论文机器人结果。
+默认采用论文引用的D4PG categorical distributional critic；可用
+--critic-type scalar保留标量MSE消融。按用户选定范围仍采用冻结ImageNet特征；
+论文训练视觉骨干，并在需要历史的任务中使用LSTM，因此不宣称完整复现。
 
 与论文/库实现的明确选择：
-  1. critic用MSE，默认exp/mean，actor与Q独立，共同使用固定视觉特征。
+  1. 默认critic为51 atoms、support[0,1]的categorical分布；actor advantage和
+     CWP只读取期望Q。scalar分支继续使用MSE，默认权重为exp/mean。
   2. 按Algorithm 1使用hard target；正文未给出CAN的N，默认100是工程配置。
   3. 一步更新先actor后critic；权重/target均detach，无Q梯度进入actor。
   4. 按§4.2使用5分量GMM；分量均值tanh、std限幅、环境动作clip为工程选择。
@@ -38,6 +41,11 @@ Algorithm 1、第 5 页 CWP 和§4.2。D3RL只用于交叉检查局部公式，�
      0.01。熵项不是论文CRR原始目标；设--mixture-entropy-coef 0可关闭。
      调整旨在减少权重退化为1和分量过早塌缩，并不保证提高成功率。旧checkpoint
      缺少这些字段时，仍使用原std范围exp(-5)～exp(2)和零熵正则。
+  9. categorical critic默认51 atoms、support[0,1]，与CAN“只在成功终止时奖励1”
+     的折扣回报范围一致。Bellman target用线性categorical projection和交叉熵；
+     advantage/CWP只读取分布期望。--critic-type scalar保留原标量Q/MSE路径。
+     固定support超出任务Bellman范围时直接报错，不静默截断任务奖励定义。
+ 10. 新checkpoint格式为v3，与已有v2明确隔离；新版脚本拒绝v2，不做迁移。
 
 外部依赖：torch、numpy；真实像素需要 torchvision、h5py、robomimic/robosuite；
 TensorBoard 使用 tensorboardX，视频使用 imageio/ffmpeg。self-test 只需 torch/numpy。
@@ -72,7 +80,7 @@ DEFAULT_DATA = Path('/home/bison/robomimic/datasets/can/ph/image_v15.hdf5')
 CAMERAS = ('agentview_image', 'robot0_eye_in_hand_image')
 PROPRIO = ('robot0_eef_pos', 'robot0_eef_quat', 'robot0_gripper_qpos')
 FEATURE_DIM = 1033  # 512 * 两个相机 + 3位置 + 4四元数 + 2夹爪位置
-FORMAT = 'clean-crr-can-v2'
+FORMAT = 'clean-crr-can-v3'
 WEIGHTS = 'ResNet18_Weights.IMAGENET1K_V1'
 
 
@@ -142,8 +150,12 @@ def load_checkpoint(path):
     # 本脚本 checkpoint 含 Python/NumPy RNG，需要 weights_only=False。
     # pickle 可执行代码，仅加载自己生成、可信来源的文件。
     checkpoint = torch.load(path, map_location='cpu', weights_only=False)
-    if checkpoint.get('format') != FORMAT:
-        raise ValueError('不是本脚本的 checkpoint；不接受 D3RL .d3')
+    actual = checkpoint.get('format')
+    if actual != FORMAT:
+        raise ValueError(
+            f'checkpoint格式为{actual!r}，当前只接受{FORMAT!r}；'
+            'v2与v3按设计隔离，请使用对应版本脚本评测旧模型'
+        )
     return checkpoint
 
 
@@ -359,7 +371,7 @@ class Actor(nn.Module):
                                  Independent(Normal(means, std), 1))
 
 
-class Critic(nn.Module):
+class ScalarCritic(nn.Module):
     def __init__(self, obs_dim, action_dim, hidden=256, mlp_type='plain',
                  residual_blocks=4):
         super().__init__()
@@ -368,6 +380,42 @@ class Critic(nn.Module):
 
     def forward(self, obs, action):
         return self.value(self.body(torch.cat([obs, action], dim=-1)))
+
+    def expected_q(self, obs, action):
+        return self(obs, action)
+
+
+class CategoricalCritic(nn.Module):
+    """D4PG/C51风格的离散回报分布；actor只读取其期望值。
+
+    输出不是动作分类，而是在固定return support上的categorical logits。
+    atoms注册为buffer，随checkpoint保存/迁移device，不进入optimizer。
+    """
+    def __init__(self, obs_dim, action_dim, hidden=256, mlp_type='plain',
+                 residual_blocks=4, num_atoms=51, v_min=0., v_max=1.):
+        super().__init__()
+        if num_atoms < 2 or not (math.isfinite(v_min) and math.isfinite(v_max)
+                                 and v_min < v_max):
+            raise ValueError('categorical critic要求atoms>=2且有限v_min<v_max')
+        self.body = mlp(obs_dim + action_dim, hidden, mlp_type, residual_blocks)
+        self.logits = nn.Linear(hidden, num_atoms)
+        self.register_buffer('atoms', torch.linspace(v_min, v_max, num_atoms))
+
+    def forward(self, obs, action):
+        return self.logits(self.body(torch.cat([obs, action], dim=-1)))
+
+    def probabilities(self, obs, action):
+        return self(obs, action).softmax(-1)
+
+    def expected_q(self, obs, action):
+        return (self.probabilities(obs, action) * self.atoms).sum(-1, keepdim=True)
+
+
+def expected_q(critic, obs, action):
+    """统一scalar/distributional接口；callable fallback仅供self-test手算。"""
+    if hasattr(critic, 'expected_q'):
+        return critic.expected_q(obs, action)
+    return critic(obs, action)
 
 
 @torch.no_grad()
@@ -394,7 +442,9 @@ def joint_log_prob(distribution, actions):
 def q_candidates(critic, obs, actions):
     batch, count, action_dim = actions.shape
     repeated = obs[:, None, :].expand(-1, count, -1).reshape(batch * count, -1)
-    return critic(repeated, actions.reshape(-1, action_dim)).reshape(batch, count)
+    return expected_q(
+        critic, repeated, actions.reshape(-1, action_dim)
+    ).reshape(batch, count)
 
 
 @torch.no_grad()
@@ -405,7 +455,7 @@ def estimate_advantage(actor, critic, obs, demo_actions, count, kind,
         candidates = sample_actions(actor, obs, count)
     values = q_candidates(critic, obs, candidates)
     baseline = values.mean(1) if kind == 'mean' else values.max(1).values
-    return critic(obs, demo_actions) - baseline[:, None]
+    return expected_q(critic, obs, demo_actions) - baseline[:, None]
 
 
 def advantage_weights(advantage, kind, beta, max_weight):
@@ -423,7 +473,44 @@ def td_target(target_actor, target_critic, rewards, next_obs, dones, gamma,
               next_actions=None):
     if next_actions is None:
         next_actions = sample_actions(target_actor, next_obs, 1)[:, 0]
-    return rewards + gamma * (1 - dones) * target_critic(next_obs, next_actions)
+    return rewards + gamma * (1 - dones) * expected_q(
+        target_critic, next_obs, next_actions
+    )
+
+
+@torch.no_grad()
+def categorical_projection(next_probabilities, rewards, dones, gamma, atoms):
+    """把 r + gamma*(1-done)*Z' 线性投影回固定support。
+
+    next_probabilities: [B,N]；rewards/dones: [B,1]；atoms: [N]。
+    当投影位置恰好命中atom（lower==upper）时必须把全部质量写入该bin；
+    常见的(lower/upper差值)公式若不单独处理，会错误丢失这部分概率。
+    """
+    if next_probabilities.ndim != 2 or atoms.ndim != 1:
+        raise ValueError('categorical projection形状错误')
+    if next_probabilities.shape[1] != len(atoms):
+        raise ValueError('概率和atoms数量不一致')
+    v_min, v_max = atoms[0], atoms[-1]
+    delta = (v_max - v_min) / (len(atoms) - 1)
+    transformed = rewards + gamma * (1 - dones) * atoms[None, :]
+    outside = (transformed < v_min) | (transformed > v_max)
+    clipped = transformed.clamp(v_min, v_max)
+    positions = (clipped - v_min) / delta
+    lower = positions.floor().long().clamp(0, len(atoms) - 1)
+    upper = positions.ceil().long().clamp(0, len(atoms) - 1)
+    same = lower == upper
+    lower_mass = next_probabilities * (upper.float() - positions)
+    upper_mass = next_probabilities * (positions - lower.float())
+    lower_mass = torch.where(same, next_probabilities, lower_mass)
+    upper_mass = torch.where(same, torch.zeros_like(upper_mass), upper_mass)
+    projected = torch.zeros_like(next_probabilities)
+    projected.scatter_add_(1, lower, lower_mass)
+    projected.scatter_add_(1, upper, upper_mass)
+    # 浮点误差只做规范化；若投影逻辑丢质量，下面的finite/sum测试会失败。
+    projected = projected.clamp_min(0)
+    projected /= projected.sum(1, keepdim=True).clamp_min(1e-12)
+    clipped_mass = (next_probabilities * outside.float()).sum(1).mean()
+    return projected, clipped_mass
 
 
 @torch.no_grad()
@@ -446,9 +533,17 @@ def make_agent(config, device):
         config.get('component_min_std', math.exp(-5)),
         config.get('component_max_std', math.exp(2)),
     ).to(device)
-    critic = Critic(config['obs_dim'], config['action_dim'], config['hidden'],
-                    config.get('mlp_type', 'plain'),
-                    config.get('residual_blocks', 4)).to(device)
+    if config['critic_type'] == 'categorical':
+        critic = CategoricalCritic(
+            config['obs_dim'], config['action_dim'], config['hidden'],
+            config.get('mlp_type', 'plain'), config.get('residual_blocks', 4),
+            config['num_atoms'], config['v_min'], config['v_max'],
+        ).to(device)
+    else:
+        critic = ScalarCritic(
+            config['obs_dim'], config['action_dim'], config['hidden'],
+            config.get('mlp_type', 'plain'), config.get('residual_blocks', 4)
+        ).to(device)
     # deepcopy 同步全部初始参数；目标网络从不进入 optimizer，也不需要梯度。
     target_actor = copy.deepcopy(actor).requires_grad_(False).eval()
     target_critic = copy.deepcopy(critic).requires_grad_(False).eval()
@@ -492,10 +587,35 @@ def update(agent, batch, config, step):
     actor_grad = gradient_norm(actor)
     agent['actor_optim'].step()
 
-    target = td_target(agent['target_actor'], agent['target_critic'],
-                       rewards, next_obs, dones, config['gamma'])
-    q = critic(obs, actions)
-    critic_loss = (q - target).square().mean()
+    if config['critic_type'] == 'categorical':
+        with torch.no_grad():
+            next_action = sample_actions(
+                agent['target_actor'], next_obs, 1
+            )[:, 0]
+            next_probs = agent['target_critic'].probabilities(
+                next_obs, next_action
+            )
+            target_probs, clipped_mass = categorical_projection(
+                next_probs, rewards, dones, config['gamma'],
+                agent['target_critic'].atoms,
+            )
+        logits = critic(obs, actions)
+        log_probs = logits.log_softmax(-1)
+        critic_loss = -(target_probs * log_probs).sum(-1).mean()
+        probabilities = logits.softmax(-1)
+        q = (probabilities * critic.atoms).sum(-1, keepdim=True)
+        target = (
+            target_probs * agent['target_critic'].atoms
+        ).sum(-1, keepdim=True)
+    else:
+        target = td_target(
+            agent['target_actor'], agent['target_critic'], rewards,
+            next_obs, dones, config['gamma']
+        )
+        q = expected_q(critic, obs, actions)
+        critic_loss = (q - target).square().mean()
+        probabilities = target_probs = None
+        clipped_mass = q.new_zeros(())
     require_finite(critic_loss, 'critic_loss')
     agent['critic_optim'].zero_grad(set_to_none=True)
     critic_loss.backward()
@@ -535,6 +655,25 @@ def update(agent, batch, config, step):
             'action_clip_fraction': (raw.abs() > 1).float().mean().item(),
             'actor_grad_norm': actor_grad, 'critic_grad_norm': critic_grad,
         }
+        if config['critic_type'] == 'categorical':
+            critic_entropy = -(
+                probabilities * probabilities.clamp_min(1e-30).log()
+            ).sum(-1)
+            target_entropy = -(
+                target_probs * target_probs.clamp_min(1e-30).log()
+            ).sum(-1)
+            metrics.update({
+                'critic_cross_entropy': critic_loss.item(),
+                'critic_distribution_entropy': critic_entropy.mean().item(),
+                'target_distribution_entropy': target_entropy.mean().item(),
+                'critic_left_edge_mass': probabilities[:, 0].mean().item(),
+                'critic_right_edge_mass': probabilities[:, -1].mean().item(),
+                'target_left_edge_mass': target_probs[:, 0].mean().item(),
+                'target_right_edge_mass': target_probs[:, -1].mean().item(),
+                'target_projection_clipped_mass': clipped_mass.item(),
+            })
+        else:
+            metrics['critic_mse'] = critic_loss.item()
         if isinstance(distribution, MixtureSameFamily):
             mixing = distribution.mixture_distribution
             component_std = distribution.component_distribution.base_dist.scale
@@ -664,9 +803,9 @@ def diagnose(agent, data, scaler, device):
     result.update({f'action_mse_dim{i}': v for i, v in enumerate(mse.tolist())})
     shuffled = x.clone()
     shuffled[:, :1024] = shuffled.flip(0)[:, :1024]
-    q = agent['critic'](x, actions)
+    q = expected_q(agent['critic'], x, actions)
     result['q_visual_shuffle_delta'] = (
-        agent['critic'](shuffled, actions) - q
+        expected_q(agent['critic'], shuffled, actions) - q
     ).abs().mean().item()
     return result
 
@@ -723,6 +862,15 @@ class Artifacts:
                 'critic': 'scalar Q, MSE',
                 'visual_backbone': 'frozen torchvision ImageNet ResNet18',
             }, ensure_ascii=False, indent=2), resume_step or 0)
+            self.writer.add_text('offline/critic', json.dumps({
+                'critic_type': config.get('critic_type'),
+                'num_atoms': config.get('num_atoms'),
+                'support': [config.get('v_min'), config.get('v_max')],
+                'scalar_loss': 'mean squared Bellman error',
+                'categorical_loss': 'cross entropy after linear Bellman projection',
+                'actor_advantage_and_cwp': 'expected return of critic distribution',
+                'support_policy': 'fail if dataset Bellman range exceeds support',
+            }, ensure_ascii=False, indent=2), resume_step or 0)
 
     def scalars(self, prefix, metrics, step):
         if self.writer is not None:
@@ -756,17 +904,22 @@ def config_from_args(args):
               'eval_episodes', 'eval_seed', 'horizon', 'seed', 'threads',
               'policy_family', 'mixture_components', 'mlp_type', 'residual_blocks',
               'eval_component_noise', 'component_min_std', 'component_max_std',
-              'mixture_entropy_coef')
+              'mixture_entropy_coef', 'critic_type', 'num_atoms', 'v_min',
+              'v_max')
     return {**{field: getattr(args, field) for field in fields},
             'obs_dim': FEATURE_DIM, 'action_dim': 7, 'weights': WEIGHTS}
 
 
 def resolve_config(config):
-    """用历史值补齐旧.pt缺失字段；不得用新的CLI默认修改旧模型或续训目标。"""
+    """补齐v3可选字段；v2已在load_checkpoint明确拒绝。"""
     config = dict(config)
     config.setdefault('component_min_std', math.exp(-5))
     config.setdefault('component_max_std', math.exp(2))
     config.setdefault('mixture_entropy_coef', 0.0)
+    config.setdefault('critic_type', 'categorical')
+    config.setdefault('num_atoms', 51)
+    config.setdefault('v_min', 0.0)
+    config.setdefault('v_max', 1.0)
     if not (math.isfinite(config['component_min_std']) and
             math.isfinite(config['component_max_std']) and
             0 < config['component_min_std'] < config['component_max_std']):
@@ -776,7 +929,30 @@ def resolve_config(config):
         raise ValueError('mixture entropy系数必须为非负有限值')
     if config.get('policy_family', 'gaussian') != 'gmm' and config['mixture_entropy_coef']:
         raise ValueError('非零mixture entropy正则只适用于GMM，请显式设系数0')
+    if config['critic_type'] not in ('categorical', 'scalar'):
+        raise ValueError('critic_type必须为categorical或scalar')
+    if config['num_atoms'] < 2:
+        raise ValueError('num_atoms必须>=2')
+    if not (math.isfinite(config['v_min']) and math.isfinite(config['v_max'])
+            and config['v_min'] < config['v_max']):
+        raise ValueError('critic support必须有限且v_min<v_max')
     return config
+
+
+def validate_critic_support(data, config, split):
+    """固定support不等于reward clipping；任务定义不匹配时立即报错。"""
+    if config['critic_type'] != 'categorical':
+        return
+    rewards, dones = data['rewards'], data['dones']
+    lower = rewards + config['gamma'] * (1 - dones) * config['v_min']
+    upper = rewards + config['gamma'] * (1 - dones) * config['v_max']
+    if lower.min() < config['v_min'] - 1e-6 or (
+        upper.max() > config['v_max'] + 1e-6
+    ):
+        raise ValueError(
+            f'{split} Bellman范围[{lower.min()}, {upper.max()}]超出'
+            f"[{config['v_min']}, {config['v_max']}]，请显式调整support"
+        )
 
 
 def metadata(config, identity, run_dir, step, best, history, status):
@@ -796,7 +972,9 @@ def metadata(config, identity, run_dir, step, best, history, status):
             'default_policy': '5-component GMM; no within-component eval noise',
             'default_mlp': 'width1024, four explicit pre-norm residual blocks',
             'default_update': 'actor first, critic second; hard target every100',
-            'intentional_variants': ['scalar MSE critic', 'frozen ImageNet vision',
+            'default_critic': 'D4PG categorical, 51 atoms on [0,1]',
+            'intentional_variants': ['optional scalar MSE critic',
+                                     'frozen ImageNet vision',
                                      'feedforward policy without LSTM'],
             'engineering_choices': ['pre-norm block layout', 'Gaussian parameter bounds',
                                     'CAN hyperparameters not supplied by the PDF',
@@ -828,7 +1006,8 @@ def train(args):
         data_path = args.dataset or DEFAULT_DATA
         stamp = datetime.now().astimezone().strftime('%Y%m%d-%H%M%S')
         run_dir = ROOT / 'runs' / (
-            f"clean_crr_can-ph-pixel_{config['weight_type']}_pid{os.getpid()}_{stamp}"
+            f"clean_crr_can-ph-pixel_{config['critic_type']}_"
+            f"{config['weight_type']}_pid{os.getpid()}_{stamp}"
         )
         run_dir.mkdir(parents=True, exist_ok=False)
     torch.set_num_threads(config['threads'])
@@ -845,6 +1024,8 @@ def train(args):
     # 骨干从不被 agent.train() 递归切回 train，优化器中也没有视觉参数。
     train_data, env_meta = cache_dataset(data_path, 'train', visual, transform, device)
     valid_data, _ = cache_dataset(data_path, 'valid', visual, transform, device)
+    validate_critic_support(train_data, config, 'train')
+    validate_critic_support(valid_data, config, 'valid')
     scaler = resumed['scaler'] if resumed else fit_scaler(train_data)
     step = resumed['step'] if resumed else 0
     sums = resumed['epoch_metric_sums'] if resumed else {}
@@ -966,7 +1147,9 @@ def self_test():
               'actor_lr': 3e-4, 'critic_lr': 3e-4, 'gamma': 0.9,
               'weight_type': 'binary', 'advantage_type': 'mean', 'beta': 1.0,
               'max_weight': 20.0, 'advantage_samples': 4, 'target_update': 'soft',
-              'tau': 0.1, 'target_interval': 2, 'steps_per_epoch': 3}
+              'tau': 0.1, 'target_interval': 2, 'steps_per_epoch': 3,
+              'critic_type': 'scalar', 'num_atoms': 51,
+              'v_min': 0.0, 'v_max': 1.0}
     agent = make_agent(config, 'cpu')
     for k in ('actor', 'critic'):
         for p, t in zip(agent[k].parameters(), agent['target_' + k].parameters()):
@@ -984,6 +1167,37 @@ def self_test():
     target = td_target(None, lambda x, a: torch.full((2, 1), 10.), r,
                        torch.zeros(2, 3), done, .9, torch.zeros(2, 2))
     torch.testing.assert_close(target, torch.tensor([[1.0], [11.0]]))
+    # Categorical projection：非整数bin、精确命中atom、terminal与support边界。
+    atoms = torch.tensor([0., .5, 1.])
+    projected, clipped = categorical_projection(
+        torch.tensor([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]]),
+        torch.tensor([[.25], [0.], [1.]]),
+        torch.tensor([[0.], [0.], [1.]]), 1., atoms,
+    )
+    torch.testing.assert_close(projected[0], torch.tensor([.5, .5, 0.]))
+    torch.testing.assert_close(projected[1], torch.tensor([0., 1., 0.]))
+    torch.testing.assert_close(projected[2], torch.tensor([0., 0., 1.]))
+    torch.testing.assert_close(projected.sum(1), torch.ones(3))
+    assert clipped == 0 and (projected >= 0).all()
+    # 越界质量必须被统计并投影到右边界，不能静默丢失。
+    edge, clipped = categorical_projection(
+        torch.tensor([[0., 0., 1.]]), torch.tensor([[.5]]),
+        torch.tensor([[0.]]), 1., atoms,
+    )
+    torch.testing.assert_close(edge, torch.tensor([[0., 0., 1.]]))
+    assert clipped == 1
+    # 交叉熵手算及梯度隔离：target分布/target critic无梯度，online critic有。
+    cconfig = {**config, 'critic_type': 'categorical', 'num_atoms': 3,
+               'v_min': 0., 'v_max': 1.}
+    categorical_agent = make_agent(cconfig, 'cpu')
+    logits = categorical_agent['critic'](batch[0], batch[1])
+    fixed_target = torch.tensor([[.2, .3, .5]]).expand(len(logits), -1)
+    manual_ce = -(fixed_target * logits.log_softmax(-1)).sum(-1).mean()
+    categorical_agent['critic_optim'].zero_grad(set_to_none=True)
+    manual_ce.backward()
+    assert any(p.grad is not None for p in categorical_agent['critic'].parameters())
+    assert all(p.grad is None for p in categorical_agent['target_critic'].parameters())
+    require_finite(manual_ce, 'manual categorical cross entropy')
     adv = torch.tensor([[-1.], [0.], [1.], [1e20]], requires_grad=True)
     torch.testing.assert_close(advantage_weights(adv, 'binary', 1, 20),
                                torch.tensor([[0.], [0.], [1.], [1.]]))
@@ -998,6 +1212,32 @@ def self_test():
     for mode, expected in [('mean', 0.), ('max', -1.)]:
         value = estimate_advantage(None, q, o, a, 2, mode, candidates)
         torch.testing.assert_close(value, torch.full((2, 1), expected))
+    # 两类critic只要期望Q相同，advantage/CWP接口就产生相同结果。
+    class FixedCategorical(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer('atoms', torch.tensor([0., .5, 1.]))
+        def expected_q(self, obs, action):
+            return action[:, :1].clamp(0, 1)
+    fixed_categorical = FixedCategorical()
+    bounded_actions = torch.tensor([[.2], [.7]])
+    fixed_candidates = torch.tensor([[[.1], [.9]], [[.1], [.9]]])
+    scalar_fn = lambda obs, action: action[:, :1].clamp(0, 1)
+    for mode in ('mean', 'max'):
+        scalar_adv = estimate_advantage(
+            None, scalar_fn, o, bounded_actions, 2, mode, fixed_candidates
+        )
+        categorical_adv = estimate_advantage(
+            None, fixed_categorical, o, bounded_actions, 2, mode,
+            fixed_candidates,
+        )
+        torch.testing.assert_close(scalar_adv, categorical_adv)
+    scalar_q = q_candidates(scalar_fn, o, fixed_candidates)
+    categorical_q = q_candidates(fixed_categorical, o, fixed_candidates)
+    torch.testing.assert_close(
+        cwp_probabilities(scalar_q, 1),
+        cwp_probabilities(categorical_q, 1),
+    )
     probs = cwp_probabilities(torch.tensor([[0., math.log(3)]]), 1)
     torch.testing.assert_close(probs, torch.tensor([[.25, .75]]))
     # §4.2的GMM：手算混合似然，确认关闭噪声后候选只能是某个分量均值。
@@ -1060,17 +1300,28 @@ def self_test():
                'mlp_type': 'residual', 'residual_blocks': 2,
                'weight_type': 'exp', 'target_update': 'hard',
                'component_min_std': .03, 'component_max_std': math.exp(2),
-               'mixture_entropy_coef': .01, 'beta': .003}
+               'mixture_entropy_coef': .01, 'beta': .003,
+               'critic_type': 'categorical', 'num_atoms': 51,
+               'v_min': 0.0, 'v_max': 1.0, 'gamma': .9}
     ga = make_agent(gconfig, 'cpu')
     for i in range(3):
         gm = update(ga, batch, gconfig, i)
         assert all(math.isfinite(v) for v in gm.values())
+        assert 'critic_cross_entropy' in gm and 'critic_mse' not in gm
+        assert 0 <= gm['target_projection_clipped_mass'] <= 1
+        assert 0 <= gm['critic_left_edge_mass'] <= 1
+    # Categorical期望是概率加权atoms，actor advantage/CWP都经expected_q读取。
+    with torch.no_grad():
+        logits = ga['critic'](batch[0], batch[1])
+        manual_q = (logits.softmax(-1) * ga['critic'].atoms).sum(-1, keepdim=True)
+        torch.testing.assert_close(ga['critic'].expected_q(batch[0], batch[1]), manual_q)
     x = batch[0]
     for mode in ('binary', 'exp', 'bc'):
         config['weight_type'] = mode
         before = [p.clone() for p in agent['target_actor'].parameters()]
         metrics = update(agent, batch, config, 1)
         assert all(math.isfinite(v) for v in metrics.values())
+        assert 'critic_mse' in metrics and 'critic_cross_entropy' not in metrics
         for p, t, old in zip(agent['actor'].parameters(),
                              agent['target_actor'].parameters(), before):
             torch.testing.assert_close(t, old * .9 + p * .1)
@@ -1157,8 +1408,17 @@ def self_test():
         assert not list(sink.directory.glob('events.*'))
         assert not list(sink.checkpoints.glob('.*.tmp'))
         sink.close()
-    print('SELF-TEST PASS: TD/terminal/边界、权重、优势、梯度隔离、hard/soft同步、'
-          'GMM似然/梯度/std边界/混合熵正则/旧配置、残差MLP、CWP、RNG隔离、完整更新恢复、'
+        incompatible = Path(directory) / 'v2.pt'
+        torch.save({'format': 'clean-crr-can-v2'}, incompatible)
+        try:
+            load_checkpoint(incompatible)
+        except ValueError as error:
+            assert 'v2' in str(error) and 'v3' in str(error)
+        else:
+            raise AssertionError('v3 loader必须明确拒绝v2 checkpoint')
+    print('SELF-TEST PASS: scalar/categorical TD、projection边界/交叉熵/期望Q、'
+          '权重/优势/CWP一致性、梯度隔离、hard/soft同步、GMM似然/梯度/std边界、'
+          '混合熵正则、残差MLP、RNG隔离、v2拒绝、完整更新恢复、'
           'best/last、no-TB。')
 
 
@@ -1205,6 +1465,11 @@ def parse_args():
                    help='actor loss中减去该系数乘mixing熵，设0关闭')
     t.add_argument('--actor-lr', type=positive_float, default=3e-4)
     t.add_argument('--critic-lr', type=positive_float, default=3e-4)
+    t.add_argument('--critic-type', choices=['categorical', 'scalar'],
+                   default='categorical')
+    t.add_argument('--num-atoms', type=positive_int, default=51)
+    t.add_argument('--v-min', type=float, default=0.0)
+    t.add_argument('--v-max', type=float, default=1.0)
     t.add_argument('--gamma', type=positive_float, default=.99)
     t.add_argument('--weight-type', choices=['binary', 'exp', 'bc'], default='exp')
     t.add_argument('--advantage-type', choices=['mean', 'max'], default='mean')
@@ -1248,6 +1513,11 @@ def parse_args():
     if args.command == 'train':
         if args.component_min_std >= args.component_max_std:
             parser.error('component-min-std 必须小于 component-max-std')
+        if args.num_atoms < 2:
+            parser.error('num-atoms 必须>=2')
+        if not (math.isfinite(args.v_min) and math.isfinite(args.v_max)
+                and args.v_min < args.v_max):
+            parser.error('v-min/v-max 必须有限且v-min<v-max')
         if not args.resume and args.policy_family != 'gmm' and args.mixture_entropy_coef:
             parser.error('单高斯消融请设置 --mixture-entropy-coef 0')
     return args
