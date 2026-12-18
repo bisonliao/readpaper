@@ -77,10 +77,8 @@ $$
 二分类可用二元交叉熵。以夹爪为例，用零表示张开，一表示闭合，预测值表示闭合概率。
 
 $$
-\begin{aligned}
 g&=\operatorname{sigmoid}(v),\qquad c^\star\in\{0,1\}\\
 \ell_{\mathrm{BCE}}&=-c^\star\log g-(1-c^\star)\log(1-g)
-\end{aligned}
 $$
 
 使用 PyTorch 的 `CrossEntropyLoss` 或 `BCEWithLogitsLoss` 时，直接传入原始 logits。对应的归一化已经包含在损失函数中。
