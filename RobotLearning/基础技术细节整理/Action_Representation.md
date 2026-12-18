@@ -77,8 +77,10 @@ $$
 二分类可用二元交叉熵。以夹爪为例，用零表示张开，一表示闭合，预测值表示闭合概率。
 
 $$
-g&=\operatorname{sigmoid}(v),\qquad c^\star\in\{0,1\}\\
+\begin{aligned}
+g&=\frac{1}{1+\exp(-v)},\qquad c^\star\in\{0,1\}\\
 \ell_{\mathrm{BCE}}&=-c^\star\log g-(1-c^\star)\log(1-g)
+\end{aligned}
 $$
 
 使用 PyTorch 的 `CrossEntropyLoss` 或 `BCEWithLogitsLoss` 时，直接传入原始 logits。对应的归一化已经包含在损失函数中。
@@ -187,12 +189,12 @@ $$
 
 #### Actor 输出头
 
-最常见的对角高斯策略使用两个线性头。第一个预测均值，第二个预测对数标准差。可以给对数标准差设置上下界，避免尺度极小或极大。
+最常见的对角高斯策略使用两个线性头。第一个预测均值，第二个预测对数标准差。下式中的最大值和最小值运算逐维裁剪对数标准差，避免尺度极小或极大。
 
 $$
 \begin{aligned}
 \mu&=W_\mu h+b_\mu\\
-r&=\operatorname{clip}(W_r h+b_r,r_{\min},r_{\max})\\
+r&=\min\!\left(r_{\max},\max(r_{\min},W_r h+b_r)\right)\\
 \sigma&=\exp(r)\\
 \mu_{\mathrm{batch}},r_{\mathrm{batch}}&\in\mathbb R^{B\times d}
 \end{aligned}
@@ -253,7 +255,7 @@ $$
 $$
 \begin{aligned}
 z&=\mu+\sigma\odot\epsilon,\qquad a=\tanh(z)\\
-z^\star&=\operatorname{atanh}(a^\star)\\
+z_j^\star&=\frac12\log\!\left(\frac{1+a_j^\star}{1-a_j^\star}\right)\\
 \log\pi_\theta(a^\star\mid s)
 &=\log q_\theta(z^\star\mid s)
 -\sum_{j=1}^{d}\log(1-(a_j^\star)^2)
@@ -292,7 +294,7 @@ $$
 
 $$
 \begin{aligned}
-z&\sim\operatorname{Categorical}(p_1(s),\ldots,p_K(s)),\qquad z\in\{1,\ldots,K\}\\
+z&\sim\mathrm{Categorical}\bigl(p_1(s),\ldots,p_K(s)\bigr),\qquad z\in\{1,\ldots,K\}\\
 P(z=k\mid s)&=p_k(s),\qquad p_k(s)\ge 0,\qquad \sum_{k=1}^{K}p_k(s)=1
 \end{aligned}
 $$
@@ -481,7 +483,7 @@ $$
 \begin{aligned}
 \ell,v&\in\mathbb R^{B\times K}\\
 \mu,\log\sigma&\in\mathbb R^{B\times K\times d}\\
-g_k&=\operatorname{sigmoid}(v_k)\\
+g_k&=\frac{1}{1+\exp(-v_k)}\\
 P(c=1\mid s,z=k)&=g_k,\qquad P(c=0\mid s,z=k)=1-g_k
 \end{aligned}
 $$
@@ -508,7 +510,7 @@ $$
 \begin{aligned}
 t_k &= \log p_k+\log f_k(u^\star\mid s)\\
 &\quad+c^\star\log g_k+(1-c^\star)\log(1-g_k)\\
-\ell_{\mathrm{hybrid}}&=-\operatorname{logsumexp}_{k}(t_k)
+\ell_{\mathrm{hybrid}}&=-\log\!\left(\sum_{k=1}^{K}\exp(t_k)\right)
 \end{aligned}
 $$
 
@@ -605,11 +607,11 @@ $$
 y&=r+\gamma(1-d^{\mathrm{term}})\bar V(s')\\
 \mathcal L_Q(\psi)
 &=\mathbb E_{\mathcal D_{\mathrm{RL}}}
-\left[(Q_\psi(s,a)-\operatorname{stopgrad}(y))^2\right]
+\left[(Q_\psi(s,a)-\mathrm{stopgrad}(y))^2\right]
 \end{aligned}
 $$
 
-**更新 Critic 时**，左侧被训练的预测使用数据中实际执行的动作。新策略提出的下一步动作参与构造目标。一个状态有十个候选，不代表数据给了十个真实回报标签。
+**更新 Critic 时**，用数据中实际执行的动作计算当前价值预测，用新策略提出的下一步动作构造目标。公式中的 `stopgrad` 表示把目标值视为常量，反向传播只更新当前价值预测这一侧。一个状态有十个候选，不代表数据给了十个真实回报标签。
 
 **更新 Actor 时**，固定 Critic 参数，让 Actor 在示范约束下提高期望价值。行为克隆正则可以直接选用前文各输出头对应的监督损失。
 
