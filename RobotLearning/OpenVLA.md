@@ -43,6 +43,7 @@ OpenVLA 的核心训练方法几乎完全继承了 RT-2，对比如下：
 | 动作预测       | 自回归生成            | 自回归生成               | 否                                                           |
 | Loss           | Next Token Prediction | Next Token Prediction    | 否                                                           |
 | 控制方式       | 闭环控制              | 闭环控制                 | 否                                                           |
+| Prompt方式     | VQA                   | VQA                      | 否，visual-question-answering (VQA)                          |
 | 视觉编码器     | 单一 ViT              | DINOv2 + SigLIP          | 架构改进，融合 DINOv2 的空间特征和 SigLIP <br />的语义特征，消融实验中成功率提升 5 个百分点。 |
 | 动作离散化范围 | Min-Max               | 1%–99% 分位数            | 细节改进，使用动作分布的第 1 和第 99 百分<br />位数确定离散化范围，提高有效控制精度。<br />验证了清洗零动作数据、微调视觉编码器和<br />增加训练轮次的重要性。 |
 | 机器人数据     | RT-1 数据集           | Open X-Embodiment        | 数据规模与多样性提升，使用 97 万条 Open <br />X-Embodiment 示范训练 7B 模型，在 29 个<br />实机任务上相比 55B 的 RT-2-X 提升 16.5 个百分点。 |
